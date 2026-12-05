@@ -16,8 +16,10 @@ Routes:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import secrets
 import threading
 import time
 from datetime import UTC, datetime
@@ -32,7 +34,7 @@ from app import audit
 from app import config as cfg
 from app.database import get_db
 from app.i18n import apply_lang_cookie, get_lang, template_context, translate
-from app.models import AuditLog, User
+from app.models import ApiToken, AuditLog, User
 from app.registry import CONVERTERS
 
 logger = logging.getLogger(__name__)
@@ -173,9 +175,14 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
     FastAPI dependency. Reads the signed session cookie and returns the
     corresponding User object. Redirects to /login if no valid session exists.
 
+    Also accepts an `Authorization: Bearer <token>` header as an alternative,
+    so browser pages and their API endpoints share one authenticator.
+
     Raise an HTTPException with status 303 (redirect) rather than 401 so the
     browser navigates to the login page instead of showing a JSON error.
     """
+    if request.headers.get("authorization", "").strip().lower().startswith("bearer "):
+        return get_current_user_from_token(request, db)
     user_id = request.session.get("user_id")
     if not user_id:
         raise HTTPException(
@@ -216,6 +223,76 @@ def get_current_user_or_401(request: Request, db: Session = Depends(get_db)) -> 
         if exc.status_code == status.HTTP_303_SEE_OTHER:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated") from exc
         raise
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# API tokens
+# ─────────────────────────────────────────────────────────────────────────────
+
+_TOKEN_PREFIX = "ict_"  # noqa: S105
+_TOKEN_PREFIX_LEN = 12
+
+
+def hash_token(token: str) -> str:
+    """SHA-256 hex digest of a token; the only form stored in the database."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def generate_token() -> tuple[str, str, str]:
+    """Return (plaintext, hash, prefix) for a fresh API token."""
+    token = _TOKEN_PREFIX + secrets.token_urlsafe(32)
+    return token, hash_token(token), token[:_TOKEN_PREFIX_LEN]
+
+
+def _token_unauthorized() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or missing API token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def get_current_user_from_token(request: Request, db: Session = Depends(get_db)) -> User:
+    """
+    Resolve the user behind an `Authorization: Bearer <token>` header.
+
+    Finds a non-revoked token of an active user, touches `last_used_at` and
+    returns that user. Answers 401 with `WWW-Authenticate: Bearer` otherwise.
+    """
+    header = request.headers.get("authorization", "")
+    scheme, _, raw = header.partition(" ")
+    token = raw.strip() if scheme.lower() == "bearer" else ""
+    if not token:
+        raise _token_unauthorized()
+
+    row = db.query(ApiToken).filter(ApiToken.token_hash == hash_token(token), ApiToken.revoked_at.is_(None)).first()
+    if row is None:
+        raise _token_unauthorized()
+
+    user = db.query(User).filter(User.id == row.user_id, User.is_active.is_(True)).first()
+    if user is None:
+        raise _token_unauthorized()
+
+    row.last_used_at = datetime.now(UTC)
+    db.commit()
+    return user
+
+
+def require_analysis_access(request: Request, current_user: User = Depends(get_current_user)) -> User:
+    """
+    Resolve a user from a bearer token or the session cookie and require the
+    analysis page. Token clients get a 403; browsers get a 303 redirect.
+    """
+    if getattr(current_user, "is_admin", False):
+        return current_user
+    if hasattr(current_user, "can_access_page") and current_user.can_access_page("analysis"):
+        return current_user
+    if request.headers.get("authorization", "").strip().lower().startswith("bearer "):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
+    raise HTTPException(
+        status_code=status.HTTP_303_SEE_OTHER,
+        headers={"Location": current_user.default_landing_path()},
+    )
 
 
 def get_admin_user(current_user: User = Depends(get_current_user)) -> User:
@@ -538,3 +615,108 @@ async def audit_log_view(
         template_context(request, entries=entries, current_user=admin, converters=CONVERTERS),
     )
     return apply_lang_cookie(request, response)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# API tokens (self-service)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _active_tokens(db: Session, user_id: int) -> list[ApiToken]:
+    return (
+        db.query(ApiToken)
+        .filter(ApiToken.user_id == user_id, ApiToken.revoked_at.is_(None))
+        .order_by(ApiToken.created_at.desc())
+        .all()
+    )
+
+
+@router.get("/account/tokens", response_class=HTMLResponse)
+async def account_tokens_form(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Render the user's API tokens and the create form."""
+    response = templates.TemplateResponse(
+        request,
+        "account_tokens.html",
+        template_context(
+            request,
+            current_user=current_user,
+            tokens=_active_tokens(db, current_user.id),
+            new_token=None,
+            error=None,
+            converters=CONVERTERS,
+        ),
+    )
+    return apply_lang_cookie(request, response)
+
+
+@router.post("/account/tokens", response_class=HTMLResponse)
+async def create_api_token(
+    request: Request,
+    name: str = Form(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Create a named token and show it once, alongside the existing tokens."""
+    lang = get_lang(request)
+    clean_name = name.strip()
+    if not clean_name:
+        response = templates.TemplateResponse(
+            request,
+            "account_tokens.html",
+            template_context(
+                request,
+                current_user=current_user,
+                tokens=_active_tokens(db, current_user.id),
+                new_token=None,
+                error=translate(lang, "acct_tokens_err_name"),
+                converters=CONVERTERS,
+            ),
+            status_code=400,
+        )
+        return apply_lang_cookie(request, response)
+
+    clean_name = clean_name[:64]
+    token, token_hash, prefix = generate_token()
+    db.add(ApiToken(user_id=current_user.id, name=clean_name, token_hash=token_hash, prefix=prefix))
+    db.commit()
+    audit.record(db, "token.create", request=request, actor=current_user, target=clean_name, detail=f"prefix={prefix}")
+
+    response = templates.TemplateResponse(
+        request,
+        "account_tokens.html",
+        template_context(
+            request,
+            current_user=current_user,
+            tokens=_active_tokens(db, current_user.id),
+            new_token=token,
+            error=None,
+            converters=CONVERTERS,
+        ),
+    )
+    return apply_lang_cookie(request, response)
+
+
+@router.post("/account/tokens/{token_id}/revoke")
+async def revoke_api_token(
+    token_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Revoke one of the user's own tokens and redirect back to the list."""
+    row = (
+        db.query(ApiToken)
+        .filter(ApiToken.id == token_id, ApiToken.user_id == current_user.id, ApiToken.revoked_at.is_(None))
+        .first()
+    )
+    if row is not None:
+        row.revoked_at = datetime.now(UTC)
+        db.commit()
+        audit.record(
+            db, "token.revoke", request=request, actor=current_user, target=row.name, detail=f"prefix={row.prefix}"
+        )
+    return RedirectResponse("/account/tokens", status_code=302)

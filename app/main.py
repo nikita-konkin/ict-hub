@@ -25,6 +25,7 @@ from starlette.types import Receive, Scope, Send
 
 from app import (
     analysis,
+    api,
     auth,
     feedback,
     indexed_data,
@@ -282,6 +283,7 @@ app.mount("/static", _RevalidatedStaticFiles(directory="app/static"), name="stat
 app.include_router(auth.router)
 app.include_router(jobs.router)
 app.include_router(analysis.router)
+app.include_router(api.router)
 app.include_router(ionmaps.router)
 app.include_router(indexed_data.router)
 app.include_router(indexer_progress.router)

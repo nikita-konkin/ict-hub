@@ -18,7 +18,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from app import config as cfg
-from app.auth import require_page_access
+from app.auth import require_analysis_access, require_page_access
 from app.data_indexer_client import clear_cache as clear_data_indexer_cache
 from app.data_indexer_client import list_parquet_satellite_structure_async
 from app.i18n import apply_lang_cookie, template_context
@@ -160,7 +160,7 @@ def _filter_incoming_headers(headers: dict[str, str]) -> dict[str, str]:
 async def analysis_proxy(
     api_path: str,
     request: Request,
-    current_user: User = Depends(require_page_access("analysis")),
+    current_user: User = Depends(require_analysis_access),
     tail: int | None = Query(default=None, ge=0),
 ):
     """

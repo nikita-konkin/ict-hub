@@ -28,6 +28,8 @@ executable is not yet established. The hub continues to use its existing runner.
   parquet output, with animation export, kriging interpolation and built-in accuracy
   validation (see [IonMaps methodology](#ionmaps-methodology) below)
 - **Fully Dockerised** — one `docker-compose up --build` and everything runs
+- **Token-authenticated HTTP API** — run converters, follow jobs and download
+  results without SSH; see [docs/api.md](docs/api.md)
 
 ---
 

@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}{{ t('acct_tokens_title') }} — {{ t('app_name') }}{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <h1 class="page-title">{{ t('acct_tokens_title') }}</h1>
+  <p class="page-subtitle">{{ t('acct_tokens_subtitle') }}</p>
+</div>
+
+<div style="max-width:640px;">
+  {% if error %}
+  <div class="alert alert-danger" style="margin-bottom:20px;">{{ error }}</div>
+  {% endif %}
+
+  {% if new_token %}
+  <div class="alert" style="margin-bottom:20px; border:1px solid #2e7d32; color:#4caf50;">
+    <div style="margin-bottom:8px; font-weight:600;">{{ t('acct_tokens_shown_once') }}</div>
+    <div style="display:flex; align-items:center; gap:8px;">
+      <code id="new-token" style="flex:1; word-break:break-all; font-family:var(--font-mono); font-size:12px;">{{ new_token }}</code>
+      <button type="button" class="btn btn-primary" data-copy-target="new-token"
+              style="flex-shrink:0;">{{ t('acct_tokens_copy') }}</button>
+    </div>
+  </div>
+  {% endif %}
+
+  <div class="card">
+    <div class="card-header">
+      <div class="card-title" style="font-size:15px;">{{ t('acct_tokens_create_card') }}</div>
+    </div>
+    <div class="card-body">
+      <form method="POST" action="/account/tokens">
+        <div class="form-group">
+          <label class="form-label" for="token-name">{{ t('acct_tokens_name_label') }}</label>
+          <input class="form-input" type="text" id="token-name" name="name"
+                 placeholder="{{ t('acct_tokens_name_placeholder') }}" autocomplete="off" required>
+        </div>
+        <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center;">
+          {{ t('acct_tokens_create_btn') }}
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:20px;">
+    <div class="card-header">
+      <div class="card-title" style="font-size:15px;">{{ t('acct_tokens_title') }}</div>
+    </div>
+    <div class="card-body">
+      {% if tokens %}
+      <table class="table" style="width:100%;">
+        <thead>
+          <tr>
+            <th>{{ t('acct_tokens_col_name') }}</th>
+            <th>{{ t('acct_tokens_col_prefix') }}</th>
+            <th>{{ t('acct_tokens_col_created') }}</th>
+            <th>{{ t('acct_tokens_col_last_used') }}</th>
+            <th>{{ t('acct_tokens_col_actions') }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for token in tokens %}
+          <tr>
+            <td>{{ token.name }}</td>
+            <td><code style="font-family:var(--font-mono); font-size:11px;">{{ token.prefix }}</code></td>
+            <td>{{ token.created_at.strftime('%Y-%m-%d %H:%M') if token.created_at else '' }}</td>
+            <td>{{ token.last_used_at.strftime('%Y-%m-%d %H:%M') if token.last_used_at else t('acct_tokens_never') }}</td>
+            <td>
+              <form method="POST" action="/account/tokens/{{ token.id }}/revoke" style="display:inline;">
+                <button type="submit" class="btn btn-ghost" style="padding:4px 10px; font-size:11px; color:#e5484d;">
+                  {{ t('acct_tokens_revoke') }}
+                </button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <div class="form-hint">{{ t('acct_tokens_none') }}</div>
+      {% endif %}
+    </div>
+  </div>
+</div>
+
+<script id="account-tokens-i18n" type="application/json">{{ t_dict('acct_tokens_copy', 'acct_tokens_copied') | tojson }}</script>
+<script src="/static/js/account-tokens.js"></script>
+{% endblock %}
