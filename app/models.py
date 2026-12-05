@@ -52,6 +52,7 @@ class User(Base):
     # Relationship: one user → many job runs
     job_runs: Mapped[list["JobRun"]] = relationship("JobRun", back_populates="user")
     feedback_reports: Mapped[list["FeedbackReport"]] = relationship("FeedbackReport", back_populates="user")
+    api_tokens: Mapped[list["ApiToken"]] = relationship("ApiToken", back_populates="user")
 
     @property
     def is_admin(self) -> bool:
@@ -278,6 +279,23 @@ class JobEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now(), nullable=False)
 
     job: Mapped["JobRun"] = relationship("JobRun", back_populates="events")
+
+
+class ApiToken(Base):
+    """A personal API token. Only the SHA-256 hash is stored, never the token itself."""
+
+    __tablename__ = "api_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now(), nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    user: Mapped["User"] = relationship("User", back_populates="api_tokens")
 
 
 class FeedbackReport(Base):

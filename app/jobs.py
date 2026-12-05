@@ -17,6 +17,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -479,52 +480,50 @@ async def run_page(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-@router.post("/jobs/start", response_class=HTMLResponse)
-async def start_job(
-    request: Request,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """
-    Called by the HTMX form submission.
+class ConverterAccessDenied(Exception):
+    """The acting user may not run the requested converter."""
 
-    1. Reads form data
-    2. Validates the converter name, then the form (app.converters.prepare_form,
-       which also fills in the server-side data paths)
-    3. Builds the Docker command and volume mapping
-    4. Starts the container (detached)
-    5. Persists the JobRun record
-    6. Returns an HTML fragment containing the job panel
 
-    The returned fragment is swapped into #job-output by HTMX; app.js then
-    initialises the panel on htmx:afterSwap and opens an EventSource on the
-    job's event stream.
-    """
-    form = await request.form()
-    is_htmx_request = request.headers.get("HX-Request") == "true"
-    converter_name = str(form.get("converter_name", ""))
+class JobLaunchFailed(Exception):
+    """Docker failed to launch the job; the JobRun is persisted with status error."""
 
+    def __init__(self, job_id: int, message: str) -> None:
+        super().__init__(message)
+        self.job_id = job_id
+        self.message = message
+
+
+@dataclass(frozen=True)
+class JobSubmission:
+    """A launched job plus the context callers need to render or report it."""
+
+    job: JobRun
+    converter: dict[str, Any]
+    notice: str
+
+
+async def submit_job(
+    db: Session,
+    current_user: User,
+    converter_name: str,
+    form_dict: dict[str, Any],
+    auto_remove: bool,
+    *,
+    request: Request | None = None,
+) -> JobSubmission:
+    """Validate and launch a converter job, shared by the HTML form and the JSON API."""
     conv = get_converter(converter_name)
     logger.info(
-        "User %r starting job with converter %r and form data %s", current_user.username, converter_name, dict(form)
+        "User %r starting job with converter %r and form data %s", current_user.username, converter_name, form_dict
     )
     if not conv:
-        return _error_fragment(f"Unknown converter: {converter_name}", 400)
+        raise FormError(f"Unknown converter: {converter_name}", 400)
 
     if not current_user.can_access_converter(converter_name):
-        if is_htmx_request:
-            return _error_fragment("Access denied for this converter.", 403)
-        raise HTTPException(status_code=403, detail="Access denied")
+        raise ConverterAccessDenied(converter_name)
 
-    # Convert form data to a regular dict for processing
-    form_dict: dict[str, Any] = {k: v for k, v in form.items() if k != "converter_name"}
-    try:
-        prepared = await prepare_form(converter_name, form_dict, db)
-    except FormError as exc:
-        return _error_fragment(exc.message, exc.status_code)
+    prepared = await prepare_form(converter_name, form_dict, db)
 
-    # Global execution option (not part of converter CLI flags): docker --rm
-    auto_remove = is_truthy_checkbox(form.get("auto_remove", False))
     form_dict["auto_remove"] = auto_remove
 
     # Handle checkboxes: absent means unchecked in HTML form encoding
@@ -542,7 +541,7 @@ async def start_job(
         command, volumes = build_command(converter_name, form_dict)
     except Exception as exc:
         logger.error("Command build error: %s", exc)
-        return _error_fragment(f"Failed to build command: {exc}", 400)
+        raise FormError(f"Failed to build command: {exc}", 400) from exc
 
     # Create the job record before starting the container so we always have
     # an audit trail, even if the container fails to start
@@ -587,8 +586,52 @@ async def start_job(
         job.finished_at = datetime.now(UTC)
         job.exit_code = -1
         db.commit()
-        return _error_fragment(f"Docker error: {exc}", 500)
+        raise JobLaunchFailed(job.id, str(exc)) from exc
 
+    return JobSubmission(job=job, converter=conv, notice=prepared.notice)
+
+
+@router.post("/jobs/start", response_class=HTMLResponse)
+async def start_job(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Called by the HTMX form submission.
+
+    1. Reads form data
+    2. Validates the converter name, then the form (app.converters.prepare_form,
+       which also fills in the server-side data paths)
+    3. Builds the Docker command and volume mapping
+    4. Starts the container (detached)
+    5. Persists the JobRun record
+    6. Returns an HTML fragment containing the job panel
+
+    The returned fragment is swapped into #job-output by HTMX; app.js then
+    initialises the panel on htmx:afterSwap and opens an EventSource on the
+    job's event stream.
+    """
+    form = await request.form()
+    is_htmx_request = request.headers.get("HX-Request") == "true"
+    converter_name = str(form.get("converter_name", ""))
+    # Convert form data to a regular dict for processing
+    form_dict: dict[str, Any] = {k: v for k, v in form.items() if k != "converter_name"}
+    # Global execution option (not part of converter CLI flags): docker --rm
+    auto_remove = is_truthy_checkbox(form.get("auto_remove", False))
+
+    try:
+        submission = await submit_job(db, current_user, converter_name, form_dict, auto_remove, request=request)
+    except FormError as exc:
+        return _error_fragment(exc.message, exc.status_code)
+    except ConverterAccessDenied:
+        if is_htmx_request:
+            return _error_fragment("Access denied for this converter.", 403)
+        raise HTTPException(status_code=403, detail="Access denied") from None
+    except JobLaunchFailed as exc:
+        return _error_fragment(f"Docker error: {exc.message}", 500)
+
+    job = submission.job
     # HTMX requests get a fragment swap; plain form posts should redirect back
     # to the converter page so the browser URL remains /run/{converter}.
     if not is_htmx_request:
@@ -598,7 +641,7 @@ async def start_job(
     response = templates.TemplateResponse(
         request,
         "job_panel.html",
-        template_context(request, job=job, converter=conv, vm_notice=prepared.notice),
+        template_context(request, job=job, converter=submission.converter, vm_notice=submission.notice),
     )
     return apply_lang_cookie(request, response)
 
@@ -795,14 +838,8 @@ async def open_job(
     return RedirectResponse(url=f"/run/{job.converter}?job_id={job.id}", status_code=303)
 
 
-@router.post("/jobs/{job_id}/stop")
-async def stop_job(
-    job_id: int,
-    request: Request,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """Stop a running container. Returns the run page for the same converter."""
+async def stop_job_by_id(db: Session, current_user: User, job_id: int) -> JobRun:
+    """Stop a running job, shared by the HTML handler and the JSON API."""
     job = db.query(JobRun).filter(JobRun.id == job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -819,6 +856,18 @@ async def stop_job(
         persist_job_finished(db, job, STOPPED_EXIT_CODE)
         await run_in_threadpool(stop_container, job.container_id)
 
+    return job
+
+
+@router.post("/jobs/{job_id}/stop")
+async def stop_job(
+    job_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Stop a running container. Returns the run page for the same converter."""
+    job = await stop_job_by_id(db, current_user, job_id)
     return RedirectResponse(f"/run/{job.converter}", status_code=302)
 
 
