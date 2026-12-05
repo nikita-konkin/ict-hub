@@ -570,6 +570,8 @@ async def availability(
         raise HTTPException(status_code=400, detail="Year must be a four-digit number")
     if not station.strip():
         raise HTTPException(status_code=400, detail="Station is required")
+    if len(station.strip()) < 4:
+        raise HTTPException(status_code=400, detail="Station must be a code of at least 4 characters, such as yosh")
 
     day_list = _parse_days(days, int(year))
     result: dict[str, dict[str, bool | None]] = {

@@ -266,6 +266,11 @@ def get_current_user_from_token(request: Request, db: Session = Depends(get_db))
     user = db.query(User).filter(User.id == row.user_id, User.is_active.is_(True)).first()
     if user is None:
         raise _token_unauthorized()
+    if user.must_change_password:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Password change required, set a new password in the web UI first",
+        )
 
     row.last_used_at = datetime.now(UTC)
     db.commit()

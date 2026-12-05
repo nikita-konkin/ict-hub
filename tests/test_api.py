@@ -586,12 +586,24 @@ class TestTokenScope:
         )
         assert response.headers.get("location") == "/login", "A token opened the browser analysis proxy"
 
+    def test_token_is_refused_while_its_account_must_change_the_password(self, client, operator_user, db):
+        token = _make_token(db, operator_user)
+        operator_user.must_change_password = True
+        db.commit()
+        response = client.get("/api/v1/converters", headers=_auth(token))
+        assert response.status_code == 403, "A token worked while its account had to change the password"
+
     def test_page_showing_a_new_token_is_not_cached(self, operator_client):
         response = operator_client.post("/account/tokens", data={"name": "cache-probe-4f"}, follow_redirects=False)
         assert "no-store" in response.headers.get("cache-control", ""), "The page showing a new token may be cached"
 
 
 class TestProbeTolerance:
+    def test_availability_refuses_a_station_shorter_than_a_marker_code(self, client, operator_user, db):
+        token = _make_token(db, operator_user)
+        response = client.get("/api/v1/availability?station=yos&year=2023&days=060", headers=_auth(token))
+        assert response.status_code == 400, "A partial station name was accepted and could match other stations"
+
     def test_availability_matches_station_folders_with_suffixes(self, client, operator_user, db, monkeypatch):
         from app import config as cfg
 

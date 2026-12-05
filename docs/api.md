@@ -29,7 +29,8 @@ curl -H "Authorization: Bearer $ICT_HUB_TOKEN" ...
 
 A token acts as the user who created it: it keeps that user's converter and page
 permissions, and can be revoked from the same Account page. Revoked tokens and
-tokens of deactivated users are rejected with `401`.
+tokens of deactivated users are rejected with `401`. While an account must change
+its password, its tokens get `403` until the new password is set in the web UI.
 
 ## Endpoints
 
@@ -158,9 +159,10 @@ curl -X POST -H "Authorization: Bearer $ICT_HUB_TOKEN" \
 
 ### `GET /api/v1/availability`
 
-Per-day booleans of what is already computed for a station and year. `days` is an
-optional inclusive range (`060-090`) or comma list; omitted, it covers the whole
-year.
+Per-day booleans of what is already computed for a station and year. `station`
+is the marker code of at least 4 characters (`yosh`), and it also matches folders
+that extend it, such as `yosh0600`. `days` is an optional inclusive range
+(`060-090`) or comma list; omitted, it covers the whole year.
 
 ```bash
 curl -H "Authorization: Bearer $ICT_HUB_TOKEN" \
