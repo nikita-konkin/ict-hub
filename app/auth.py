@@ -175,14 +175,9 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
     FastAPI dependency. Reads the signed session cookie and returns the
     corresponding User object. Redirects to /login if no valid session exists.
 
-    Also accepts an `Authorization: Bearer <token>` header as an alternative,
-    so browser pages and their API endpoints share one authenticator.
-
     Raise an HTTPException with status 303 (redirect) rather than 401 so the
     browser navigates to the login page instead of showing a JSON error.
     """
-    if request.headers.get("authorization", "").strip().lower().startswith("bearer "):
-        return get_current_user_from_token(request, db)
     user_id = request.session.get("user_id")
     if not user_id:
         raise HTTPException(
@@ -229,7 +224,6 @@ def get_current_user_or_401(request: Request, db: Session = Depends(get_db)) -> 
 # API tokens
 # ─────────────────────────────────────────────────────────────────────────────
 
-_TOKEN_PREFIX = "ict_"  # noqa: S105
 _TOKEN_PREFIX_LEN = 12
 
 
@@ -240,7 +234,7 @@ def hash_token(token: str) -> str:
 
 def generate_token() -> tuple[str, str, str]:
     """Return (plaintext, hash, prefix) for a fresh API token."""
-    token = _TOKEN_PREFIX + secrets.token_urlsafe(32)
+    token = "ict_" + secrets.token_urlsafe(32)
     return token, hash_token(token), token[:_TOKEN_PREFIX_LEN]
 
 
@@ -276,23 +270,6 @@ def get_current_user_from_token(request: Request, db: Session = Depends(get_db))
     row.last_used_at = datetime.now(UTC)
     db.commit()
     return user
-
-
-def require_analysis_access(request: Request, current_user: User = Depends(get_current_user)) -> User:
-    """
-    Resolve a user from a bearer token or the session cookie and require the
-    analysis page. Token clients get a 403; browsers get a 303 redirect.
-    """
-    if getattr(current_user, "is_admin", False):
-        return current_user
-    if hasattr(current_user, "can_access_page") and current_user.can_access_page("analysis"):
-        return current_user
-    if request.headers.get("authorization", "").strip().lower().startswith("bearer "):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
-    raise HTTPException(
-        status_code=status.HTTP_303_SEE_OTHER,
-        headers={"Location": current_user.default_landing_path()},
-    )
 
 
 def get_admin_user(current_user: User = Depends(get_current_user)) -> User:
@@ -696,6 +673,7 @@ async def create_api_token(
             error=None,
             converters=CONVERTERS,
         ),
+        headers={"Cache-Control": "no-store"},
     )
     return apply_lang_cookie(request, response)
 

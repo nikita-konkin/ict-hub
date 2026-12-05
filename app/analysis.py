@@ -18,7 +18,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from app import config as cfg
-from app.auth import require_analysis_access, require_page_access
+from app.auth import require_page_access
 from app.data_indexer_client import clear_cache as clear_data_indexer_cache
 from app.data_indexer_client import list_parquet_satellite_structure_async
 from app.i18n import apply_lang_cookie, template_context
@@ -139,10 +139,10 @@ _HOP_BY_HOP_HEADERS = frozenset(
         "host",
     }
 )
-# The hub session cookie must not reach the backend. Accept-Encoding is left to
-# httpx so the backend only uses encodings httpx can decode; httpx sets its own
-# Content-Length for the forwarded body.
-_DROP_OUTGOING_HEADERS = _HOP_BY_HOP_HEADERS | {"cookie", "accept-encoding", "content-length"}
+# The hub session cookie and API token must not reach the backend.
+# Accept-Encoding is left to httpx so the backend only uses encodings httpx can
+# decode; httpx sets its own Content-Length for the forwarded body.
+_DROP_OUTGOING_HEADERS = _HOP_BY_HOP_HEADERS | {"cookie", "authorization", "accept-encoding", "content-length"}
 # httpx has already decoded the body, so the upstream encoding and length no
 # longer describe it; backend cookies would be set on the hub's origin.
 _DROP_INCOMING_HEADERS = _HOP_BY_HOP_HEADERS | {"content-encoding", "content-length", "set-cookie"}
@@ -160,7 +160,7 @@ def _filter_incoming_headers(headers: dict[str, str]) -> dict[str, str]:
 async def analysis_proxy(
     api_path: str,
     request: Request,
-    current_user: User = Depends(require_analysis_access),
+    current_user: User = Depends(require_page_access("analysis")),
     tail: int | None = Query(default=None, ge=0),
 ):
     """
@@ -170,7 +170,16 @@ async def analysis_proxy(
       /analysis/api/absoltec/raw?year=2026&doy=1&station=aksu&format=csv
     """
     _ = current_user  # explicit auth guard via dependency
+    return await forward(api_path, request, tail)
 
+
+async def forward(api_path: str, request: Request, tail: int | None = None) -> Response:
+    """
+    Relay a request to the TEC Analysis Backend and return its answer.
+
+    Shared by the browser proxy and the token API so both reach the backend
+    the same way, without the hub's cookie or the caller's token.
+    """
     base_url = cfg.ANALYSIS_API_BASE_URL.strip().rstrip("/")
     if not base_url:
         raise HTTPException(

@@ -526,6 +526,7 @@ async def submit_job(
 
     form_dict["auto_remove"] = auto_remove
 
+    # Handle checkboxes: absent means unchecked in HTML form encoding
     for flag in conv["flags"]:
         if flag["type"] == "checkbox":
             key = flag["long"].lstrip("-").replace("-", "_")
@@ -533,6 +534,7 @@ async def submit_job(
             if form_dict[key] == "on":
                 form_dict[key] = True
 
+    # Persist effective flags (include defaults) so history is fully reproducible.
     form_dict = _apply_converter_flag_defaults(conv, form_dict)
 
     try:
@@ -541,6 +543,8 @@ async def submit_job(
         logger.error("Command build error: %s", exc)
         raise FormError(f"Failed to build command: {exc}", 400) from exc
 
+    # Create the job record before starting the container so we always have
+    # an audit trail, even if the container fails to start
     job = JobRun(
         user_id=current_user.id,
         converter=converter_name,
@@ -611,7 +615,9 @@ async def start_job(
     form = await request.form()
     is_htmx_request = request.headers.get("HX-Request") == "true"
     converter_name = str(form.get("converter_name", ""))
+    # Convert form data to a regular dict for processing
     form_dict: dict[str, Any] = {k: v for k, v in form.items() if k != "converter_name"}
+    # Global execution option (not part of converter CLI flags): docker --rm
     auto_remove = is_truthy_checkbox(form.get("auto_remove", False))
 
     try:
@@ -626,9 +632,12 @@ async def start_job(
         return _error_fragment(f"Docker error: {exc.message}", 500)
 
     job = submission.job
+    # HTMX requests get a fragment swap; plain form posts should redirect back
+    # to the converter page so the browser URL remains /run/{converter}.
     if not is_htmx_request:
         return RedirectResponse(url=f"/run/{converter_name}?job_id={job.id}", status_code=303)
 
+    # Return the SSE monitoring panel. HTMX will swap this into #job-output.
     response = templates.TemplateResponse(
         request,
         "job_panel.html",
@@ -842,6 +851,8 @@ async def stop_job_by_id(db: Session, current_user: User, job_id: int) -> JobRun
         raise HTTPException(status_code=403, detail="Access denied")
 
     if job.container_id and job.status == "running":
+        # Record the stop first: `docker stop` waits for the container to exit,
+        # and that exit reaches the log producer before this call returns.
         persist_job_finished(db, job, STOPPED_EXIT_CODE)
         await run_in_threadpool(stop_container, job.container_id)
 

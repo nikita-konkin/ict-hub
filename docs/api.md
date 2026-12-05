@@ -180,52 +180,63 @@ curl -H "Authorization: Bearer $ICT_HUB_TOKEN" \
 
 An unreachable source yields `null` for its field and a note in `warnings`.
 
-## Downloading results
+### `GET /api/v1/analysis/{path}`
 
-Results are downloaded through the existing analysis proxy, which also accepts
-the token. Data endpoints accept `format=csv` and `format=xlsx`:
+Results from the analysis backend, the same data the Analysis page shows. The
+path and query go to the backend unchanged, so every endpoint listed on that
+page works here. Data endpoints accept `format=csv` and `format=xlsx`. The token
+needs the Analysis page permission, otherwise the answer is `403`, and it is not
+passed on to the backend.
 
 ```bash
 curl -H "Authorization: Bearer $ICT_HUB_TOKEN" \
-  "http://10.0.0.130:8081/analysis/api/absoltec/raw/range?year=2023&doy_start=60&doy_end=90&station=yosh&format=xlsx" \
+  "http://10.0.0.130:8081/api/v1/analysis/absoltec/raw/range?year=2023&doy_start=60&doy_end=90&station=yosh&format=xlsx" \
   -o tec_yosh_2023_060_090.xlsx
 ```
+
+The browser proxy at `/analysis/api/...` still serves the web UI, but it accepts
+only a logged-in session, not a token.
 
 ## Worked example: TEC for YOSH, March 2023, 30-minute step
 
 Days `060`–`090` of 2023 for station `yosh`, computed at a 0.5-hour step and
-downloaded as Excel.
+downloaded as Excel. Each step waits for the previous job, because it reads that
+job's output. The script needs `curl` and `jq`.
 
 ```bash
-TOKEN="$ICT_HUB_TOKEN"
 BASE="http://10.0.0.130:8081"
-AUTH="Authorization: Bearer $TOKEN"
+AUTH="Authorization: Bearer $ICT_HUB_TOKEN"
 
-# 1. Health and availability.
-curl -H "$AUTH" "$BASE/api/v1/health"
-curl -H "$AUTH" "$BASE/api/v1/availability?station=yosh&year=2023&days=060-090"
+start_job() {
+  curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" -d "$1" "$BASE/api/v1/jobs" | jq -r .id
+}
 
-# 2. If any day shows "tecsuite_dat": false, run TEC-suite for the missing
-#    RINEX days first (this example runs the whole March range).
-curl -X POST -H "$AUTH" -H "Content-Type: application/json" \
-  -d '{"converter": "tec-suite", "params": {"root_subpath": "/2023_original", "days": "60-90"}}' \
-  "$BASE/api/v1/jobs"
+wait_job() {
+  while :; do
+    job=$(curl -s -H "$AUTH" "$BASE/api/v1/jobs/$1")
+    status=$(echo "$job" | jq -r .status)
+    [ "$status" = "running" ] || break
+    sleep 60
+  done
+  echo "job $1: $status"
+  [ "$status" = "success" ] || { echo "$job" | jq .errors; return 1; }
+}
 
-# 3. Reconstruct AbsolTEC with a 0.5-hour step.
-curl -X POST -H "$AUTH" -H "Content-Type: application/json" \
-  -d '{"converter": "abstec-native", "params": {"site": "yosh", "year": "2023", "days": "060-090", "time_step_hours": "0.5"}}' \
-  "$BASE/api/v1/jobs"
+# 1. Health and what is already computed.
+curl -s -H "$AUTH" "$BASE/api/v1/health" | jq .
+curl -s -H "$AUTH" "$BASE/api/v1/availability?station=yosh&year=2023&days=060-090" | jq .
 
-# 4. Poll the returned job id until status is "success" (or "failed").
-curl -H "$AUTH" "$BASE/api/v1/jobs/123"
+# 2. TEC-suite for the RINEX days of March (skip if every day has "tecsuite_dat": true).
+wait_job "$(start_job '{"converter": "tec-suite", "params": {"root_subpath": "/2023_original", "days": "60-90"}}')"
 
-# 5. Convert the native output to Parquet for those days.
-curl -X POST -H "$AUTH" -H "Content-Type: application/json" \
-  -d '{"converter": "dat-parquet-handler", "params": {"direction": "dat-to-parquet", "dataset_profile": "abstec-native", "day_from": "60", "day_to": "90"}}' \
-  "$BASE/api/v1/jobs"
+# 3. AbsolTEC reconstruction with a 0.5-hour step.
+wait_job "$(start_job '{"converter": "abstec-native", "params": {"site": "yosh", "year": "2023", "days": "060-090", "time_step_hours": "0.5"}}')"
 
-# 6. Download the result as Excel.
+# 4. The 2023 native output of those days to Parquet, which the download reads.
+wait_job "$(start_job '{"converter": "dat-parquet-handler", "params": {"direction": "dat-to-parquet", "dataset_profile": "abstec-native", "root_subpath": "/2023", "day_from": "60", "day_to": "90"}}')"
+
+# 5. The result as Excel (format=csv gives CSV).
 curl -H "$AUTH" \
-  "$BASE/analysis/api/absoltec/raw/range?year=2023&doy_start=60&doy_end=90&station=yosh&format=xlsx" \
+  "$BASE/api/v1/analysis/absoltec/raw/range?year=2023&doy_start=60&doy_end=90&station=yosh&format=xlsx" \
   -o tec_yosh_2023_060_090.xlsx
 ```

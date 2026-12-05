@@ -3,7 +3,7 @@ api.py — Token-authenticated JSON HTTP API under /api/v1.
 
 Agents use these endpoints instead of SSH: check health and disk space, list
 converters, start and follow jobs, stop them, inspect what is already computed
-and download results through the analysis proxy.
+and download results from the analysis backend.
 """
 
 from __future__ import annotations
@@ -22,12 +22,13 @@ from urllib.parse import quote
 import docker
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app import build_info
 from app import config as cfg
+from app.analysis import forward
 from app.auth import get_current_user_from_token
 from app.converters import FormError, dat_parquet_profiles
 from app.data_indexer_client import list_abstec_output_structure_async, list_tecsuite_output_structure_async
@@ -265,8 +266,8 @@ async def _analysis_health() -> tuple[bool, str | None]:
         return False, "not configured"
     try:
         async with httpx.AsyncClient(timeout=_HEALTH_TIMEOUT_SEC, trust_env=False) as client:
-            response = await client.get(f"{url}/health")
-        if response.status_code < 400:
+            response = await client.get(f"{url}/")
+        if response.status_code < 500:
             return True, None
         return False, f"HTTP {response.status_code}"
     except Exception as exc:
@@ -382,8 +383,7 @@ def _has_site(tree: list[dict[str, Any]], year: str, day: str, station: str) -> 
                 continue
             if str(day_item.get("day", "")).zfill(3) != day:
                 continue
-            sites = [str(site).lower() for site in day_item.get("sites", [])]
-            if target in sites:
+            if any(str(site).lower().startswith(target) for site in day_item.get("sites", [])):
                 return True
     return False
 
@@ -615,3 +615,15 @@ async def availability(
             result[day]["abstec_parquet"] = day in parquet_days
 
     return {"station": station, "year": year, "days": result, "warnings": warnings}
+
+
+@router.get("/analysis/{api_path:path}")
+async def analysis_data(
+    api_path: str,
+    request: Request,
+    current_user: User = Depends(get_current_user_from_token),
+) -> Response:
+    """Read data from the analysis backend, as the Analysis page does; format=csv or xlsx selects a file."""
+    if not (current_user.is_admin or current_user.can_access_page("analysis")):
+        raise HTTPException(status_code=403, detail="Analysis access denied")
+    return await forward(api_path, request)

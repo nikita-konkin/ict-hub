@@ -3,7 +3,7 @@
 import hashlib
 import json
 from datetime import UTC, datetime
-from typing import ClassVar
+from typing import Any, ClassVar
 from unittest.mock import patch
 
 import pytest
@@ -487,40 +487,61 @@ class TestConvertersEndpoint:
         assert "root_subpath" in keys
 
 
-class TestAnalysisProxyToken:
-    def test_analysis_proxy_accepts_token(self, client, operator_user, db, monkeypatch):
-        from app import config as cfg
+def _fake_backend(monkeypatch) -> list[dict[str, Any]]:
+    from app import config as cfg
 
-        monkeypatch.setattr(cfg, "ANALYSIS_API_BASE_URL", "http://tec-backend:8000")
+    monkeypatch.setattr(cfg, "ANALYSIS_API_BASE_URL", "http://tec-backend:8000")
+    calls: list[dict[str, Any]] = []
 
-        class FakeResponse:
-            status_code = 200
-            content = b'{"ok": true}'
-            headers: ClassVar[dict[str, str]] = {"content-type": "application/json"}
+    class FakeResponse:
+        status_code = 200
+        content = b'{"ok": true}'
+        headers: ClassVar[dict[str, str]] = {"content-type": "application/json"}
 
-        class FakeClient:
-            def __init__(self, *args, **kwargs):
-                pass
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
 
-            async def __aenter__(self):
-                return self
+        async def __aenter__(self):
+            return self
 
-            async def __aexit__(self, *args):
-                return False
+        async def __aexit__(self, *args):
+            return False
 
-            async def request(self, method, url, headers=None, content=None):
-                return FakeResponse()
+        async def request(self, method, url, headers=None, content=None):
+            calls.append({"method": method, "url": url, "headers": dict(headers or {})})
+            return FakeResponse()
 
-        monkeypatch.setattr("app.analysis.httpx.AsyncClient", FakeClient)
+    monkeypatch.setattr("app.analysis.httpx.AsyncClient", FakeClient)
+    return calls
+
+
+class TestAnalysisDownload:
+    def test_token_downloads_results_through_the_api(self, client, operator_user, db, monkeypatch):
+        _fake_backend(monkeypatch)
         token = _make_token(db, operator_user)
-        response = client.get("/analysis/api/absoltec/raw?year=2023&doy=1&station=yosh", headers=_auth(token))
-        assert response.status_code == 200
-        assert response.json() == {"ok": True}
+        response = client.get("/api/v1/analysis/absoltec/raw?year=2023&doy=1&station=yosh", headers=_auth(token))
+        assert response.json() == {"ok": True}, "The API did not relay the analysis backend answer"
 
-    def test_analysis_proxy_rejects_token_without_analysis_page(self, client, db, monkeypatch):
-        from app import config as cfg
+    def test_api_forwards_the_path_and_query_to_the_backend(self, client, operator_user, db, monkeypatch):
+        calls = _fake_backend(monkeypatch)
+        token = _make_token(db, operator_user)
+        client.get(
+            "/api/v1/analysis/absoltec/raw/range?year=2023&doy_start=60&doy_end=90&station=yosh&format=xlsx",
+            headers=_auth(token),
+        )
+        assert calls[0]["url"] == (
+            "http://tec-backend:8000/absoltec/raw/range?year=2023&doy_start=60&doy_end=90&station=yosh&format=xlsx"
+        ), "The API did not forward the path and query unchanged"
 
-        monkeypatch.setattr(cfg, "ANALYSIS_API_BASE_URL", "http://tec-backend:8000")
+    def test_api_does_not_pass_the_token_to_the_backend(self, client, operator_user, db, monkeypatch):
+        calls = _fake_backend(monkeypatch)
+        token = _make_token(db, operator_user)
+        client.get("/api/v1/analysis/absoltec/days?year=2023&station=yosh", headers=_auth(token))
+        assert "authorization" not in {name.lower() for name in calls[0]["headers"]}, "The token leaked to the backend"
+
+    def test_api_refuses_a_token_without_the_analysis_page(self, client, db, monkeypatch):
+        _fake_backend(monkeypatch)
         user = User(
             username="no-analysis",
             hashed_pw="x",
@@ -530,8 +551,12 @@ class TestAnalysisProxyToken:
         db.add(user)
         db.commit()
         token = _make_token(db, user)
-        response = client.get("/analysis/api/absoltec/raw?year=2023&doy=1&station=yosh", headers=_auth(token))
-        assert response.status_code == 403
+        response = client.get("/api/v1/analysis/absoltec/raw?year=2023&doy=1&station=yosh", headers=_auth(token))
+        assert response.status_code == 403, "A token without the analysis page reached the backend"
+
+    def test_api_answers_401_for_an_unknown_token(self, client):
+        response = client.get("/api/v1/analysis/absoltec/days?year=2023&station=yosh", headers=_auth("ict_wrong-k3"))
+        assert response.status_code == 401, "The analysis download accepted an unknown token"
 
 
 def test_token_hash_matches_sha256():
@@ -540,3 +565,78 @@ def test_token_hash_matches_sha256():
     assert token_hash == hashlib.sha256(token.encode("utf-8")).hexdigest()
     assert token_hash == hash_token(token)
     assert prefix == token[:12]
+
+
+class TestTokenScope:
+    def test_token_cannot_open_session_pages(self, client, operator_user, db):
+        token = _make_token(db, operator_user)
+        response = client.get("/history", headers=_auth(token), follow_redirects=False)
+        assert response.headers.get("location") == "/login", "A token opened a session page"
+
+    def test_token_cannot_create_another_token(self, client, operator_user, db):
+        token = _make_token(db, operator_user)
+        client.post("/account/tokens", data={"name": "minted-7q"}, headers=_auth(token), follow_redirects=False)
+        assert db.query(ApiToken).filter(ApiToken.name == "minted-7q").count() == 0, "A token minted another token"
+
+    def test_token_cannot_use_the_browser_analysis_proxy(self, client, operator_user, db, monkeypatch):
+        _fake_backend(monkeypatch)
+        token = _make_token(db, operator_user)
+        response = client.get(
+            "/analysis/api/absoltec/days?year=2023&station=yosh", headers=_auth(token), follow_redirects=False
+        )
+        assert response.headers.get("location") == "/login", "A token opened the browser analysis proxy"
+
+    def test_page_showing_a_new_token_is_not_cached(self, operator_client):
+        response = operator_client.post("/account/tokens", data={"name": "cache-probe-4f"}, follow_redirects=False)
+        assert "no-store" in response.headers.get("cache-control", ""), "The page showing a new token may be cached"
+
+
+class TestProbeTolerance:
+    def test_availability_matches_station_folders_with_suffixes(self, client, operator_user, db, monkeypatch):
+        from app import config as cfg
+
+        monkeypatch.setattr(cfg, "DATA_INDEXER_URL", "http://indexer:8000")
+
+        async def tree(root):
+            return [{"year": "2023", "days": [{"day": "060", "sites": ["YOSH0600"]}]}]
+
+        async def reachable():
+            return (True, None)
+
+        async def no_days(station, year):
+            return set()
+
+        monkeypatch.setattr("app.api.list_tecsuite_output_structure_async", tree)
+        monkeypatch.setattr("app.api.list_abstec_output_structure_async", tree)
+        monkeypatch.setattr("app.api._indexer_health", reachable)
+        monkeypatch.setattr("app.api._analysis_days", no_days)
+        token = _make_token(db, operator_user)
+        body = client.get("/api/v1/availability?station=yosh&year=2023&days=060", headers=_auth(token)).json()
+        assert body["days"]["060"]["tecsuite_dat"] is True, "A station folder with a suffix was not matched"
+
+    def test_analysis_backend_without_health_route_counts_as_reachable(self, client, operator_user, db, monkeypatch):
+        from app import config as cfg
+
+        monkeypatch.setattr(cfg, "ANALYSIS_API_BASE_URL", "http://tec-backend:8000")
+        monkeypatch.setattr("app.api._docker_ping", lambda: (True, None))
+
+        class Answer:
+            status_code = 404
+
+        class Backend:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url):
+                return Answer()
+
+        monkeypatch.setattr("app.api.httpx.AsyncClient", Backend)
+        token = _make_token(db, operator_user)
+        body = client.get("/api/v1/health", headers=_auth(token)).json()
+        assert body["analysis_backend"]["reachable"] is True, "A responding backend was reported unreachable"
